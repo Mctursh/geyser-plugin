@@ -1,0 +1,13 @@
+[package]
+name = "geyser-dryrun"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+agave-geyser-plugin-interface = "2.3.13"
+solana-clock = "2.2.3"
+crossbeam = "0.8.4"
+rusqlite = { version = "0.39.0", features = ["bundled"] }
