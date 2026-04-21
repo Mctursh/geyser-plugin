@@ -1,20 +1,17 @@
-use std::{sync::{Arc, Mutex, MutexGuard, RwLock}, thread::{Builder, JoinHandle}, time::{Duration, Instant}};
+mod account;
+
+use std::{thread::{Builder, JoinHandle}};
 
 use agave_geyser_plugin_interface::geyser_plugin_interface::{GeyserPlugin, ReplicaAccountInfoVersions, Result};
-use rusqlite::{Connection, params};
 use solana_clock::Slot;
-use crossbeam::{channel::{Sender, unbounded}};
+// use crossbeam::{channel::{Sender, unbounded}};
+use tokio::sync::broadcast::{Sender, channel};
+use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
-pub struct AccountUpdate {
-    slot: Slot,
-    is_startup: bool,
-    pubkey: [u8; 32],
-    owner: [u8; 32],
-    lamports: u64,
-    data: Vec<u8>,
-    write_version: u64
-}
+use account::account_update::{AccountUpdate, SubscribeRequest, account_update_service_server::{AccountUpdateService}};
+use tonic::{Request, Response, Status, transport::Server};
 
+use crate::account::account_update::account_update_service_server::AccountUpdateServiceServer;
 
 #[derive(Debug)]
 pub struct DryRunGeyserPlugin{
@@ -25,7 +22,30 @@ pub struct DryRunGeyserPlugin{
 struct PluginInner {
     sender: Sender<AccountUpdate>,
     worker: JoinHandle<()>,
-    // conn: Arc<Mutex<Connection>>
+}
+
+struct AccountUpdateGrpc {
+    sender: Sender<AccountUpdate>
+}
+
+#[tonic::async_trait]
+impl AccountUpdateService for AccountUpdateGrpc {
+
+    type SubscribeAccountUpdatesStream = 
+    std::pin::Pin<Box<dyn tokio_stream::Stream<Item = std::result::Result<AccountUpdate, tonic::Status>> + Send>>;
+
+    async fn subscribe_account_updates(&self, _req: Request<SubscribeRequest>) -> std::result::Result<Response<Self::SubscribeAccountUpdatesStream>, Status> {
+        let subscriber = self.sender.subscribe();
+        let stream = BroadcastStream::new(subscriber).map(|val| {
+            match val {
+                Ok(account_update) => Ok(account_update),
+                Err(_errtype) => Err(Status::internal("Failed to receive account update"))
+            }
+        });
+
+        let stream = Box::pin(stream);
+        Ok(Response::new(stream))
+    }
 }
 
 impl GeyserPlugin for DryRunGeyserPlugin {
@@ -35,55 +55,25 @@ impl GeyserPlugin for DryRunGeyserPlugin {
     }
 
     fn on_load(&mut self, _config_file: &str, _is_reload: bool) -> Result<()> {
-        let (sender, receiver) = unbounded::<AccountUpdate>();
-
-        let conn = Connection::open("/Users/mctursh/Documents/blockchain/open-source/geyser-dryrun/data/geyser_dryrun.db").unwrap(); // Todo handle error correctly
-        conn.execute("CREATE TABLE IF NOT EXISTS account_updates (slot INTEGER, is_startup BOOLEAN, pubkey BLOB, owner BLOB, lamports INTEGER, data BLOB, write_version INTEGER)", []).unwrap();
-
-        // let conn = Arc::new(Mutex::new(conn));
-        // let worker_conn = Arc::clone(&conn);
+        let (sender, _receiver) = channel::<AccountUpdate>(10_000);
+        let grpc_sender = sender.clone();
 
         let worker = Builder::new()
-            .name("acc_update_worker".to_string())
+            .name("grpc_server".to_string())
             .spawn(move || {
-                // conn;
-                // let worker_conn = worker_conn.lock().unwrap();
-                loop {
-                    let mut batch = Vec::new();
-                    match receiver.recv() {
-                        Ok(account_update) => {
-                            batch.push(account_update);
-                            
-                            // println!("Inserted account update in {:?}", duration);
-                        }
-                        Err(_) => {
-                            println!("Worker thread exiting");
-                            break;
-                        }
-                    }
-
-                    while let Ok(account_update) = receiver.try_recv() {
-                        batch.push(account_update);
-                    }
-
-                    let start = Instant::now();
-                    // DryRunGeyserPlugin::insert_account_update(&conn, account_update);
-                    conn.execute("BEGIN", []).unwrap();
-                    let tx_count = batch.len();
-                    for update in batch {
-                        DryRunGeyserPlugin::insert_account_update(&conn, update);
-                    }
-                    conn.execute("COMMIT", []).unwrap();
-                    let duration = start.elapsed();
-                    println!("Inserted {:?} accounts updates in {:?}",tx_count, duration);
-                    // if duration > Duration::from_millis(1) {
-                    //     println!("Slow insert: {:?}", duration);
-                    // }
-                }
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                runtime.block_on(async {
+                    let account_update_grpc = AccountUpdateGrpc {
+                        sender: grpc_sender
+                    };
+                    let _grpc_server = Server::builder()
+                        .add_service(AccountUpdateServiceServer::new(account_update_grpc))
+                        .serve("0.0.0.0:50051".parse().unwrap())
+                        .await
+                        .unwrap();
+                })
             }).unwrap();
         self.inner = Some (PluginInner { sender, worker });
-        // self.inner = Some (PluginInner { sender, worker, conn });
-
 
         println!("Loaded called");
         Ok(())
@@ -107,22 +97,22 @@ impl GeyserPlugin for DryRunGeyserPlugin {
         if let Some(inner) = &self.inner {
             let (pubkey, owner, lamports, data, write_version) = match account {
                 ReplicaAccountInfoVersions::V0_0_1(account_info) => (
-                    account_info.pubkey.to_vec().try_into().unwrap(),
-                    account_info.owner.to_vec().try_into().unwrap(),
+                    account_info.pubkey.to_vec(),
+                    account_info.owner.to_vec(),
                     account_info.lamports,
                     account_info.data.to_vec(),
                     account_info.write_version
                 ),
                 ReplicaAccountInfoVersions::V0_0_2(account_info) => (
-                    account_info.pubkey.to_vec().try_into().unwrap(),
-                    account_info.owner.to_vec().try_into().unwrap(),
+                    account_info.pubkey.to_vec(),
+                    account_info.owner.to_vec(),
                     account_info.lamports,
-                    account_info.data.to_vec(), // TODO - handle 
+                    account_info.data.to_vec(),
                     account_info.write_version
                 ),
                 ReplicaAccountInfoVersions::V0_0_3(account_info) => (
-                    account_info.pubkey.to_vec().try_into().unwrap(),
-                    account_info.owner.to_vec().try_into().unwrap(),
+                    account_info.pubkey.to_vec(),
+                    account_info.owner.to_vec(),
                     account_info.lamports,
                     account_info.data.to_vec(),
                     account_info.write_version
@@ -130,7 +120,7 @@ impl GeyserPlugin for DryRunGeyserPlugin {
             };
             
             let data = AccountUpdate {
-                slot,
+                slot: slot as u64,
                 is_startup,
                 pubkey,
                 owner,
@@ -156,22 +146,6 @@ impl DryRunGeyserPlugin {
         Self {
             inner: None
         }
-    }
-
-    pub fn insert_account_update(conn: &Connection, account_update: AccountUpdate) {
-    // pub fn insert_account_update(conn: &MutexGuard<Connection>, account_update: AccountUpdate) {
-        conn.execute(
-            "INSERT INTO account_updates (slot, is_startup, pubkey, owner, lamports, data, write_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                account_update.slot as i64,
-                account_update.is_startup,
-                &account_update.pubkey,
-                &account_update.owner[..],
-                account_update.lamports as i64,
-                &account_update.data[..],
-                account_update.write_version as i64
-            ],
-        ).unwrap();
     }
 }
 

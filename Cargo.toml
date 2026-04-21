@@ -11,3 +11,11 @@ agave-geyser-plugin-interface = "2.3.13"
 solana-clock = "2.2.3"
 crossbeam = "0.8.4"
 rusqlite = { version = "0.39.0", features = ["bundled"] }
+tonic = "0.14"
+prost = "0.14"
+tonic-prost = "0.14"
+tokio-stream = { version = "0.1", features = ["sync"]}
+tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
+
+[build-dependencies]
+tonic-prost-build = "0.14"
